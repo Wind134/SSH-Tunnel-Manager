@@ -18,9 +18,17 @@ public partial class HostKeyDialog : Window
         FingerprintText.Text = fingerprint;
     }
 
+    public HostKeyDecision Decision { get; private set; } = HostKeyDecision.Cancel;
+
     private void Reject_Click(object sender, RoutedEventArgs e)
-        => DialogResult = false;
+    {
+        Decision = HostKeyDecision.Reject;
+        DialogResult = false;
+    }
 
     private void Trust_Click(object sender, RoutedEventArgs e)
-        => DialogResult = true;
+    {
+        Decision = HostKeyDecision.Trust;
+        DialogResult = true;
+    }
 }

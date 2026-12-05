@@ -35,7 +35,7 @@ public partial class MainView : System.Windows.Controls.UserControl
 
         _tunnelManager.HostKeyConfirmationRequested += (request, cancellationToken) =>
         {
-            bool result = false;
+            var decision = HostKeyDecision.Cancel;
             Dispatcher.Invoke(() =>
             {
                 var dialog = new Views.HostKeyDialog(
@@ -43,9 +43,10 @@ public partial class MainView : System.Windows.Controls.UserControl
                     request.Fingerprint,
                     request.Algorithm);
                 dialog.Owner = Window.GetWindow(this);
-                result = dialog.ShowDialog() == true;
+                dialog.ShowDialog();
+                decision = dialog.Decision;
             });
-            return Task.FromResult(result);
+            return Task.FromResult(decision);
         };
     }
 

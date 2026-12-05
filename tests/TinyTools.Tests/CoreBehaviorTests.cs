@@ -27,8 +27,47 @@ public class CoreBehaviorTests
 
         Assert.NotNull(eventInfo);
         Assert.Equal(
-            typeof(Func<HostKeyConfirmationRequest, CancellationToken, Task<bool>>),
+            typeof(Func<HostKeyConfirmationRequest, CancellationToken, Task<HostKeyDecision>>),
             eventInfo!.EventHandlerType);
+    }
+
+    [Fact]
+    public void RequestHostKeyDecisionTimesOutToCancelWithoutHanging()
+    {
+        using var manager = new TunnelManager
+        {
+            HostKeyConfirmationTimeout = TimeSpan.FromMilliseconds(50),
+        };
+        var state = new TunnelState(new TunnelConfig { Name = "timeout-test" });
+        var request = new HostKeyConfirmationRequest(state, "AA:BB", "ssh-ed25519", false);
+        var tcs = new TaskCompletionSource<HostKeyDecision>();
+        manager.HostKeyConfirmationRequested += (_, _) => tcs.Task;
+
+        var decision = manager.RequestHostKeyDecision(request, CancellationToken.None);
+
+        Assert.Equal(HostKeyDecision.Cancel, decision);
+    }
+
+    [Theory]
+    [InlineData(HostKeyDecision.Trust)]
+    [InlineData(HostKeyDecision.Reject)]
+    [InlineData(HostKeyDecision.Cancel)]
+    public void RequestHostKeyDecisionForwardsHandlerDecision(HostKeyDecision expected)
+    {
+        using var manager = new TunnelManager();
+        var state = new TunnelState(new TunnelConfig { Name = "decision-test" });
+        var request = new HostKeyConfirmationRequest(state, "AA:BB", "ssh-ed25519", false);
+        manager.HostKeyConfirmationRequested += (_, _) => Task.FromResult(expected);
+
+        Assert.Equal(expected, manager.RequestHostKeyDecision(request, CancellationToken.None));
+    }
+
+    [Fact]
+    public void OnlyTunnelConfigurationExceptionStopsAutoReconnect()
+    {
+        Assert.True(TunnelManager.IsPermanentConfigurationError(new TunnelConfigurationException("missing key")));
+        Assert.False(TunnelManager.IsPermanentConfigurationError(new InvalidOperationException("transient ssh state")));
+        Assert.False(TunnelManager.IsPermanentConfigurationError(null));
     }
 
     [Fact]
