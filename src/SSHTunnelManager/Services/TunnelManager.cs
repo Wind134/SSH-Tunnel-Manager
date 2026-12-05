@@ -8,6 +8,21 @@ using SSHTunnelManager.Models;
 
 namespace SSHTunnelManager.Services;
 
+public enum HostKeyDecision
+{
+    Cancel,
+    Trust,
+    Reject,
+}
+
+public sealed class TunnelConfigurationException : Exception
+{
+    public TunnelConfigurationException(string message) : base(message) { }
+
+    public TunnelConfigurationException(string message, Exception? innerException)
+        : base(message, innerException) { }
+}
+
 public sealed record HostKeyConfirmationRequest(
     TunnelState State,
     string Fingerprint,
@@ -263,6 +278,7 @@ public class TunnelManager : IDisposable
         var config = state.Config;
         var name = config.Name;
 
+        bool hostKeyCancelled = false;
         if (_disposed || ct.IsCancellationRequested)
             return;
 
@@ -313,7 +329,7 @@ public class TunnelManager : IDisposable
             }
             else
             {
-                throw new InvalidOperationException("未知的认证方式");
+                throw new TunnelConfigurationException("未知的认证方式");
             }
 
             var connInfo = new ConnectionInfo(host, config.SshPort, config.SshUser, authMethods)
@@ -323,16 +339,16 @@ public class TunnelManager : IDisposable
                 MaxSessions = 64,
             };
 
-            state.Client = new SshClient(connInfo)
+            var client = new SshClient(connInfo)
             {
                 KeepAliveInterval = TimeSpan.FromSeconds(30)
             };
-            state.Client.ErrorOccurred += (_, e) =>
+            client.ErrorOccurred += (_, e) =>
             {
                 Log(name, $"SSH 连接异常：{ScrubHost(e.Exception.Message, config)}");
             };
 
-            state.Client.HostKeyReceived += (sender, e) =>
+            client.HostKeyReceived += (sender, e) =>
             {
                 var fingerprintHex = BitConverter.ToString(e.FingerPrint).Replace("-", ":");
 
@@ -355,67 +371,59 @@ public class TunnelManager : IDisposable
                 }
 
                 // First-time (Unknown) or the trusted fingerprint no longer matches.
-                // Both need explicit user confirmation; persist the result either way
-                // so we don't keep nagging on every reconnect attempt.
                 bool isChangedKey = config.HostKeyTrust == HostKeyTrust.Trusted;
                 if (isChangedKey)
                     Log(name, "警告：已保存的指纹与服务器提供的指纹不一致");
                 Log(name, $"主机密钥指纹：{e.HostKeyName} {fingerprintHex}");
 
                 state.Status = TunnelStatus.HostKeyPending;
-                bool trust = false;
-                try
-                {
-                    var request = new HostKeyConfirmationRequest(
-                        state, fingerprintHex, e.HostKeyName, isChangedKey);
-                    trust = HostKeyConfirmationRequested?
-                        .Invoke(request, ct)
-                        .GetAwaiter()
-                        .GetResult() ?? false;
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    trust = false;
-                }
-                catch (Exception ex)
-                {
-                    Log(name, $"主机密钥确认失败：{ex.Message}");
-                    trust = false;
-                }
+                var request = new HostKeyConfirmationRequest(
+                    state, fingerprintHex, e.HostKeyName, isChangedKey);
+                var decision = RequestHostKeyDecision(request, ct);
 
-                if (trust)
+                switch (decision)
                 {
-                    config.HostKeyFingerprint = fingerprintHex;
-                    config.HostKeyTrust = HostKeyTrust.Trusted;
-                    e.CanTrust = true;
-                    Log(name, "用户已信任该主机密钥");
-                    ConfigChanged?.Invoke();
-                }
-                else
-                {
-                    // Persist the offered fingerprint AND the rejection, so the next
-                    // reconnect (or a heartbeat-triggered retry) doesn't prompt again.
-                    // The user can reset this by editing and re-saving the tunnel.
-                    config.HostKeyFingerprint = fingerprintHex;
-                    config.HostKeyTrust = HostKeyTrust.Rejected;
-                    e.CanTrust = false;
-                    Log(name, "用户已拒绝该主机密钥");
-                    ConfigChanged?.Invoke();
+                    case HostKeyDecision.Trust:
+                        config.HostKeyFingerprint = fingerprintHex;
+                        config.HostKeyTrust = HostKeyTrust.Trusted;
+                        e.CanTrust = true;
+                        Log(name, "用户已信任该主机密钥");
+                        ConfigChanged?.Invoke();
+                        break;
+                    case HostKeyDecision.Reject:
+                        // Persist the offered fingerprint AND the rejection, so the next
+                        // reconnect (or a heartbeat-triggered retry) doesn't prompt again.
+                        // The user can reset this by editing and re-saving the tunnel.
+                        config.HostKeyFingerprint = fingerprintHex;
+                        config.HostKeyTrust = HostKeyTrust.Rejected;
+                        e.CanTrust = false;
+                        Log(name, "用户已拒绝该主机密钥");
+                        ConfigChanged?.Invoke();
+                        break;
+                    default:
+                        hostKeyCancelled = true;
+                        e.CanTrust = false;
+                        Log(name, "用户取消了主机密钥确认");
+                        break;
                 }
             };
+
+            state.Client = client;
 
             // SSH.NET's Connect() doesn't accept a cancellation token, so we wrap it
             // with WaitAsync: cancelling the token abandons the await (and we then
             // dispose the half-built client), even if the underlying socket keeps
             // grinding through its own timeout.
-            var connectTask = Task.Run(() => state.Client.Connect());
+            var connectTask = Task.Run(() => client.Connect());
             try
             {
                 await connectTask.WaitAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                CleanupResources(state);
+                CleanupPair(client, null);
+                if (ReferenceEquals(state.Client, client))
+                    state.Client = null;
                 state.Status = TunnelStatus.Disconnected;
                 state.StatusMessage = "已取消";
                 Log(name, "连接已取消");
@@ -423,6 +431,12 @@ public class TunnelManager : IDisposable
                 // client; observe its eventual fault so it never becomes an
                 // unobserved-task-exception.
                 _ = connectTask.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                return;
+            }
+
+            if (ct.IsCancellationRequested || !ReferenceEquals(state.Client, client))
+            {
+                CleanupPair(client, null);
                 return;
             }
 
@@ -442,8 +456,13 @@ public class TunnelManager : IDisposable
                 Log(name, $"端口转发异常：{ScrubHost(e.Exception.Message, config)}");
             };
 
-            state.Client.AddForwardedPort(forward);
+            client.AddForwardedPort(forward);
             await Task.Run(() => forward.Start(), ct);
+            if (ct.IsCancellationRequested || !ReferenceEquals(state.Client, client))
+            {
+                CleanupPair(client, forward);
+                return;
+            }
             state.ForwardedPort = forward;
 
             Log(name, $"端口转发已启动：远程 {config.RemotePort} → 本地 {config.LocalPort}");
@@ -455,23 +474,38 @@ public class TunnelManager : IDisposable
         catch (SshException ex)
         {
             CleanupResources(state);
+            if (ct.IsCancellationRequested)
+            {
+                state.Status = TunnelStatus.Disconnected;
+                state.StatusMessage = "已取消";
+                return;
+            }
+            if (hostKeyCancelled)
+            {
+                state.Status = TunnelStatus.Disconnected;
+                state.StatusMessage = "已取消主机密钥确认";
+                return;
+            }
             state.Status = TunnelStatus.Failed;
             var masked = ScrubHost(ex.Message, config);
             state.StatusMessage = masked;
             Log(name, $"连接失败：{masked}");
-            // Don't reschedule if the user (or Dispose) cancelled mid-attempt.
-            if (!ct.IsCancellationRequested)
-                TryReconnect(state, ex);
+            TryReconnect(state, ex);
         }
         catch (Exception ex)
         {
             CleanupResources(state);
+            if (ct.IsCancellationRequested)
+            {
+                state.Status = TunnelStatus.Disconnected;
+                state.StatusMessage = "已取消";
+                return;
+            }
             state.Status = TunnelStatus.Failed;
             var masked = ScrubHost(ex.Message, config);
             state.StatusMessage = masked;
             Log(name, $"错误：{masked}");
-            if (!ct.IsCancellationRequested)
-                TryReconnect(state, ex);
+            TryReconnect(state, ex);
         }
     }
 
@@ -480,30 +514,30 @@ public class TunnelManager : IDisposable
         // Pre-flight checks so failures produce a clear, actionable message
         // instead of an opaque "access denied" from deep inside SSH.NET.
         if (string.IsNullOrWhiteSpace(keyPath))
-            throw new InvalidOperationException(
+            throw new TunnelConfigurationException(
                 "No private key file selected. Edit this tunnel and choose a key file, or switch to password auth.");
 
         if (Directory.Exists(keyPath))
-            throw new InvalidOperationException(
+            throw new TunnelConfigurationException(
                 $"The key path points to a folder, not a file: {keyPath}");
 
         if (!File.Exists(keyPath))
-            throw new FileNotFoundException(
-                $"Private key file not found: {keyPath}", keyPath);
+            throw new TunnelConfigurationException(
+                $"Private key file not found: {keyPath}");
 
         // Verify we can actually read the file before handing it to SSH.NET.
         try
         {
             using var probe = File.OpenRead(keyPath);
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
             Log(name, $"私钥文件无读取权限：{keyPath}");
-            throw new UnauthorizedAccessException(
+            throw new TunnelConfigurationException(
                 $"No permission to read the key file:\n{keyPath}\n\n" +
                 "Fix on Windows: right-click the file → Properties → Security, and grant your " +
                 "account Read permission. Or run in PowerShell:\n" +
-                $"  icacls \"{keyPath}\" /grant:r \"$env:USERNAME:R\"");
+                $"  icacls \"{keyPath}\" /grant:r \"$env:USERNAME:R\"", ex);
         }
         catch (IOException ex)
         {
@@ -516,12 +550,15 @@ public class TunnelManager : IDisposable
         }
         catch (Renci.SshNet.Common.SshException ex)
         {
-            throw new InvalidOperationException(
+            throw new TunnelConfigurationException(
                 "The private key could not be parsed. Verify that the key format and " +
                 "passphrase are valid, then select the key again.\n\n" +
                 $"Details: {ex.Message}", ex);
         }
     }
+
+    public static bool IsPermanentConfigurationError(Exception? failure)
+        => failure is TunnelConfigurationException;
 
     private void TryReconnect(TunnelState state, Exception? failure = null)
     {
@@ -540,9 +577,7 @@ public class TunnelManager : IDisposable
         // Configuration errors won't fix themselves by retrying: a missing /
         // unreadable / unsupported key file needs the user to convert or repair
         // it. Reconnecting 5 times just spams the log with the same error.
-        if (failure is InvalidOperationException
-            or FileNotFoundException
-            or UnauthorizedAccessException)
+        if (IsPermanentConfigurationError(failure))
         {
             Log(state.Config.Name, "配置错误 — 已禁用自动重连，请修复隧道设置。");
             return;
@@ -605,11 +640,51 @@ public class TunnelManager : IDisposable
         LogMessage?.Invoke(tunnelName, $"[{timestamp}] {tunnelName} -> {message}");
     }
 
+    public TimeSpan HostKeyConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
+    public HostKeyDecision RequestHostKeyDecision(HostKeyConfirmationRequest request, CancellationToken ct)
+    {
+        var handler = HostKeyConfirmationRequested;
+        if (handler is null)
+            return HostKeyDecision.Cancel;
+
+        var timeout = HostKeyConfirmationTimeout > TimeSpan.Zero
+            ? HostKeyConfirmationTimeout
+            : TimeSpan.FromSeconds(60);
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linkedCts.CancelAfter(timeout);
+
+        try
+        {
+            var confirmTask = handler.Invoke(request, linkedCts.Token);
+            var delayTask = Task.Delay(timeout, ct);
+            var completed = Task.WhenAny(confirmTask, delayTask).GetAwaiter().GetResult();
+            if (!ReferenceEquals(completed, confirmTask))
+            {
+                linkedCts.Cancel();
+                _ = confirmTask.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                Log(request.State.Config.Name, "主机密钥确认超时");
+                return HostKeyDecision.Cancel;
+            }
+            return confirmTask.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return HostKeyDecision.Cancel;
+        }
+        catch (Exception ex)
+        {
+            Log(request.State.Config.Name, $"主机密钥确认失败：{ex.Message}");
+            return HostKeyDecision.Cancel;
+        }
+    }
+
     /// <summary>
     /// Raised from the SSH connection worker when user confirmation is required.
     /// UI layers may asynchronously marshal the request to their dispatcher.
     /// </summary>
-    public event Func<HostKeyConfirmationRequest, CancellationToken, Task<bool>>?
+    public event Func<HostKeyConfirmationRequest, CancellationToken, Task<HostKeyDecision>>?
         HostKeyConfirmationRequested;
 
     public void Dispose()

@@ -234,7 +234,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task<bool> ConfirmHostKeyAsync(
+    private async Task<HostKeyDecision> ConfirmHostKeyAsync(
         HostKeyConfirmationRequest request,
         CancellationToken cancellationToken)
     {
@@ -244,15 +244,15 @@ public sealed partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            return false;
+            return HostKeyDecision.Cancel;
         }
 
-        var completion = new TaskCompletionSource<bool>(
+        var completion = new TaskCompletionSource<HostKeyDecision>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         ContentDialog? activeDialog = null;
         using var registration = cancellationToken.Register(() =>
         {
-            completion.TrySetResult(false);
+            completion.TrySetResult(HostKeyDecision.Cancel);
             DispatcherQueue.TryEnqueue(() => activeDialog?.Hide());
         });
 
@@ -264,7 +264,7 @@ public sealed partial class MainWindow : Window
                 {
                     if (cancellationToken.IsCancellationRequested)
                     {
-                        completion.TrySetResult(false);
+                        completion.TrySetResult(HostKeyDecision.Cancel);
                         return;
                     }
 
@@ -293,15 +293,21 @@ public sealed partial class MainWindow : Window
                         Title = request.IsChangedKey ? "主机密钥已变化" : "确认主机密钥",
                         Content = content,
                         PrimaryButtonText = "信任并连接",
-                        CloseButtonText = "拒绝",
+                        SecondaryButtonText = "拒绝",
+                        CloseButtonText = "取消",
                         DefaultButton = ContentDialogButton.Close,
                     };
-                    completion.TrySetResult(
-                        await activeDialog.ShowAsync() == ContentDialogResult.Primary);
+                    var dialogResult = await activeDialog.ShowAsync();
+                    completion.TrySetResult(dialogResult switch
+                    {
+                        ContentDialogResult.Primary => HostKeyDecision.Trust,
+                        ContentDialogResult.Secondary => HostKeyDecision.Reject,
+                        _ => HostKeyDecision.Cancel,
+                    });
                 }
                 catch (Exception)
                 {
-                    completion.TrySetResult(false);
+                    completion.TrySetResult(HostKeyDecision.Cancel);
                 }
                 finally
                 {
@@ -309,7 +315,9 @@ public sealed partial class MainWindow : Window
                 }
             });
 
-            return queued && await completion.Task.ConfigureAwait(false);
+            return queued
+                ? await completion.Task.ConfigureAwait(false)
+                : HostKeyDecision.Cancel;
         }
         finally
         {
